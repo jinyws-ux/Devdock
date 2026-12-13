@@ -772,8 +772,12 @@ class DevDockWindow(QWidget):
         self.ext_filter_combo.currentIndexChanged.connect(self._render_extensions)
 
         self.btn_check_updates = QPushButton("检查更新")
-        self.btn_check_updates.setObjectName("MiniAccent")
+        self.btn_check_updates.setObjectName("MiniBtn")
         self.btn_check_updates.clicked.connect(self.trigger_check_extension_updates)
+
+        self.btn_update_all_ext = QPushButton("一键更新全部")
+        self.btn_update_all_ext.setObjectName("MiniAccent")
+        self.btn_update_all_ext.clicked.connect(self.trigger_update_all_extensions)
 
         btn_rescan_ext = QPushButton("↻")
         btn_rescan_ext.setObjectName("MiniBtn")
@@ -782,6 +786,7 @@ class DevDockWindow(QWidget):
 
         ext_hdr.addWidget(self.ext_filter_combo)
         ext_hdr.addWidget(self.btn_check_updates)
+        ext_hdr.addWidget(self.btn_update_all_ext)
         ext_hdr.addWidget(btn_rescan_ext)
         ext_layout.addLayout(ext_hdr)
 
@@ -1495,11 +1500,20 @@ class DevDockWindow(QWidget):
             col.addWidget(sub_lbl)
             row.addLayout(col, 1)
 
-            if item.update_cmd or item.is_git:
-                btn_upd = QPushButton("更新")
-                btn_upd.setObjectName("MiniAccent" if item.update_state == "update_available" else "MiniBtn")
-                btn_upd.clicked.connect(lambda _=False, it=item: self._trigger_ext_update(it))
-                row.addWidget(btn_upd)
+            can_auto_update = bool(item.update_cmd or item.is_git or item.repo)
+            btn_upd = QPushButton("更新")
+            if item.update_state == "update_available":
+                btn_upd.setObjectName("MiniAccent")
+                btn_upd.setToolTip(f"一键更新到 {item.latest_version}（更新前自动备份旧版）")
+            else:
+                btn_upd.setObjectName("MiniBtn")
+                btn_upd.setToolTip(
+                    "立即拉取最新版本并更新（更新前自动备份）"
+                    if can_auto_update
+                    else "点击配置 GitHub 仓库或更新命令以启用一键更新"
+                )
+            btn_upd.clicked.connect(lambda _=False, it=item: self._on_click_ext_update(it))
+            row.addWidget(btn_upd)
 
             if item.repo:
                 btn_rel = QPushButton("Release")
@@ -1521,9 +1535,55 @@ class DevDockWindow(QWidget):
             self.ext_layout.addWidget(card)
         self.ext_layout.addStretch()
 
+    def _on_click_ext_update(self, item: ExtensionItem) -> None:
+        if not (item.update_cmd or item.is_git or item.repo):
+            self._open_ext_source_dialog(item)
+            return
+        self._trigger_ext_update(item)
+
     def _trigger_ext_update(self, item: ExtensionItem) -> None:
-        self.status_bar.setText(f"正在更新 {item.name}...")
+        self.status_bar.setText(f"正在下载并更新 {item.name}（自动备份旧版）...")
         self._run_bg(run_extension_update, self._on_ext_update_done, item)
+
+    def trigger_update_all_extensions(self) -> None:
+        targets = [it for it in self._extensions if it.update_state == "update_available" and (it.repo or it.is_git or it.update_cmd)]
+        if not targets:
+            QMessageBox.information(
+                self,
+                "一键更新全部",
+                "当前没有待更新的项。请先点击「检查更新」扫描 GitHub 最新版本。",
+            )
+            return
+        summary_lines = [f"- {t.name}: {t.version or '?'} → {t.latest_version or '最新'}" for t in targets]
+        ans = QMessageBox.question(
+            self,
+            "确认一键更新全部",
+            "即将自动备份并更新以下插件 / Skill：\n\n" + "\n".join(summary_lines) + "\n\n确认继续吗？",
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+
+        self.btn_update_all_ext.setEnabled(False)
+        self.status_bar.setText(f"正在批量更新 {len(targets)} 项插件 / Skill...")
+
+        def _batch() -> tuple[bool, str]:
+            ok_cnt = 0
+            fail_msgs: list[str] = []
+            for t in targets:
+                ok, msg = run_extension_update(t)
+                if ok:
+                    ok_cnt += 1
+                else:
+                    fail_msgs.append(msg)
+            if fail_msgs:
+                return False, f"批量更新完成：成功 {ok_cnt}/{len(targets)}；失败：{fail_msgs[0]}"
+            return True, f"批量更新全部成功（共 {ok_cnt} 项），旧版已自动备份"
+
+        self._run_bg(_batch, self._on_batch_ext_update_done)
+
+    def _on_batch_ext_update_done(self, result: object) -> None:
+        self.btn_update_all_ext.setEnabled(True)
+        self._on_ext_update_done(result)
 
     def _on_ext_update_done(self, result: object) -> None:
         if isinstance(result, tuple) and len(result) == 2:

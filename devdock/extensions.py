@@ -3,9 +3,13 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
+import tempfile
+import time
 import urllib.error
 import urllib.request
+import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
@@ -471,27 +475,204 @@ def check_extensions_updates(items: list[ExtensionItem]) -> list[ExtensionItem]:
     return items
 
 
+PRESERVE_USER_FILES = {
+    "config.json",
+    "settings.json",
+    "agents.local.md",
+    ".env",
+    ".patched-shortcuts.json",
+    ".office-viewer-install.json",
+    ".agy-meme-install",
+}
+
+
+def _resolve_release_zip_url(repo: str, tag: str) -> str:
+    """Find best .zip asset from GitHub release page (no API rate limit), fallback to source archive."""
+    headers = {"User-Agent": "Mozilla/5.0 DevDock-Updater/0.1"}
+    repo_name = repo.split("/")[-1].lower()
+
+    if tag:
+        # Try both exact tag and v-prefixed tag for expanded_assets
+        candidates_tags = [tag] if tag.lower().startswith("v") else [f"v{tag}", tag]
+        for t in candidates_tags:
+            url = f"https://github.com/{repo}/releases/expanded_assets/{urllib.request.quote(t)}"
+            req = urllib.request.Request(url, headers=headers)
+            try:
+                with urllib.request.urlopen(req, timeout=8) as resp:
+                    html = resp.read().decode("utf-8", errors="ignore")
+                zips = re.findall(r'href="(/' + re.escape(repo) + r'/releases/download/[^"]+\.zip)"', html)
+                if zips:
+                    # Prefer zip whose filename contains repo_name and is not macos/linux/dlc/pack only
+                    def _score(href: str) -> tuple[int, int]:
+                        fn = href.rsplit("/", 1)[-1].lower()
+                        s = 0
+                        if repo_name in fn:
+                            s += 4
+                        if "win" in fn or "windows" in fn:
+                            s += 2
+                        if any(bad in fn for bad in ("macos", "darwin", "linux", "pack", "dlc", "claude")):
+                            s -= 5
+                        return (s, -len(fn))
+
+                    best = max(zips, key=_score)
+                    if _score(best)[0] >= 0:
+                        return f"https://github.com{best}"
+            except Exception:
+                continue
+
+        # Fallback to GitHub source archive for that tag
+        for t in candidates_tags:
+            arch = f"https://github.com/{repo}/archive/refs/tags/{urllib.request.quote(t)}.zip"
+            req = urllib.request.Request(arch, method="HEAD", headers=headers)
+            try:
+                with urllib.request.urlopen(req, timeout=8):
+                    return arch
+            except Exception:
+                continue
+
+    return f"https://github.com/{repo}/archive/HEAD.zip"
+
+
+def _locate_extracted_source(extract_root: Path, item: ExtensionItem) -> Path:
+    entries = [p for p in extract_root.iterdir() if p.name != "__MACOSX"]
+    root = entries[0] if (len(entries) == 1 and entries[0].is_dir()) else extract_root
+
+    # For single Skill repos containing multiple skills, find matching subfolder
+    if item.kind == "skill" and not (root / "SKILL.md").exists():
+        for cand in (
+            root / item.name,
+            root / "skills" / item.name,
+            root / ".claude" / "skills" / item.name,
+        ):
+            if cand.is_dir() and (cand / "SKILL.md").exists():
+                return cand
+        for sk in root.rglob("SKILL.md"):
+            if sk.parent.name.lower() == item.name.lower():
+                return sk.parent
+    return root
+
+
+def _sync_directory_preserving_user_files(src: Path, dst: Path) -> None:
+    dst.mkdir(parents=True, exist_ok=True)
+    for child in src.iterdir():
+        if child.name == ".git":
+            continue
+        target = dst / child.name
+        if child.is_file():
+            if target.exists() and child.name.lower() in PRESERVE_USER_FILES:
+                continue
+            shutil.copy2(child, target)
+        elif child.is_dir():
+            _sync_directory_preserving_user_files(child, target)
+
+
+def _run_installer_script_if_present(src_dir: Path) -> tuple[bool, bool, str]:
+    """Run bundled Windows update/install script if present. Returns (ran, ok, msg)."""
+    # Prefer non-interactive PowerShell scripts over .bat (which may call pause)
+    for ps_name in ("update.ps1", "install.ps1"):
+        script = src_dir / ps_name
+        if script.exists():
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+                cwd=str(src_dir),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                encoding="utf-8",
+                errors="ignore",
+                creationflags=CREATE_NO_WINDOW,
+                timeout=120,
+            )
+            out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+            last = out.splitlines()[-1] if out else f"{ps_name} 退出码 {proc.returncode}"
+            return True, proc.returncode == 0, last
+
+    for bat_name in ("update.bat", "install.bat"):
+        script = src_dir / bat_name
+        if script.exists():
+            # Strip trailing pause if any by piping echo.|cmd
+            proc = subprocess.run(
+                f'echo.| cmd /c "{script}"',
+                shell=True,
+                cwd=str(src_dir),
+                capture_output=True,
+                encoding="utf-8",
+                errors="ignore",
+                creationflags=CREATE_NO_WINDOW,
+                timeout=120,
+            )
+            out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+            last = out.splitlines()[-1] if out else f"{bat_name} 退出码 {proc.returncode}"
+            return True, proc.returncode == 0, last
+
+    return False, False, ""
+
+
 def run_extension_update(item: ExtensionItem) -> tuple[bool, str]:
+    # 1. Explicit custom update command
     cmd = item.update_cmd.strip()
     if not cmd and item.is_git:
         cmd = "git pull --ff-only"
-    if not cmd:
-        return False, f"{item.name} 未配置自动更新命令，可点「Release」前往下载或点「配源」设置更新命令"
+
+    if cmd:
+        try:
+            proc = subprocess.run(
+                cmd,
+                shell=True,
+                cwd=item.path,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                encoding="utf-8",
+                errors="ignore",
+                creationflags=CREATE_NO_WINDOW,
+                timeout=90,
+            )
+            out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+            last = out.splitlines()[-1] if out else "完成"
+            if proc.returncode == 0:
+                return True, f"{item.name} 更新完成：{last[:90]}"
+            return False, f"{item.name} 更新失败：{last[:120]}"
+        except Exception as exc:
+            return False, f"{item.name} 更新异常：{exc}"
+
+    # 2. Automatic GitHub Release / archive download & safe update
+    if not item.repo:
+        return False, f"{item.name} 尚未配置 GitHub 仓库或更新命令，请先点「配源」"
+
+    backup_root = Path(tempfile.gettempdir()) / "devdock-ext-backup"
+    backup_root.mkdir(parents=True, exist_ok=True)
+    backup_dir = backup_root / f"{item.name}-{int(time.time())}"
 
     try:
-        proc = subprocess.run(
-            cmd,
-            shell=True,
-            cwd=item.path,
-            capture_output=True,
-            text=True,
-            creationflags=CREATE_NO_WINDOW,
-            timeout=90,
-        )
-        out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
-        last = out.splitlines()[-1] if out else "完成"
-        if proc.returncode == 0:
-            return True, f"{item.name} 更新完成：{last[:90]}"
-        return False, f"{item.name} 更新失败：{last[:120]}"
+        zip_url = _resolve_release_zip_url(item.repo, item.latest_version)
+        with tempfile.TemporaryDirectory(prefix="devdock-upd-") as tmp:
+            tmp_path = Path(tmp)
+            zip_file = tmp_path / "pkg.zip"
+            req = urllib.request.Request(zip_url, headers={"User-Agent": "Mozilla/5.0 DevDock-Updater/0.1"})
+            with urllib.request.urlopen(req, timeout=45) as resp, open(zip_file, "wb") as fh:
+                shutil.copyfileobj(resp, fh)
+
+            extract_dir = tmp_path / "extracted"
+            with zipfile.ZipFile(zip_file, "r") as zf:
+                zf.extractall(extract_dir)
+
+            src_dir = _locate_extracted_source(extract_dir, item)
+            dst_dir = Path(item.path)
+
+            # Backup existing directory before mutating
+            if dst_dir.exists():
+                shutil.copytree(dst_dir, backup_dir, dirs_exist_ok=True)
+
+            # Prefer bundled installer if this is a full plugin package
+            if item.kind == "plugin":
+                ran, ok, msg = _run_installer_script_if_present(src_dir)
+                if ran:
+                    if ok:
+                        return True, f"{item.name} 已自动拉取并运行安装脚本完成（备份：{backup_dir.name}）"
+                    return False, f"{item.name} 安装脚本执行失败（旧版已备份至 {backup_dir}）：{msg[:100]}"
+
+            # Otherwise sync files safely while preserving local user configs
+            _sync_directory_preserving_user_files(src_dir, dst_dir)
+            ver_tag = item.latest_version or "最新源码"
+            return True, f"{item.name} 已更新至 {ver_tag}（旧版备份：{backup_dir.name}）"
     except Exception as exc:
-        return False, f"{item.name} 更新异常：{exc}"
+        return False, f"{item.name} 自动更新失败：{exc}"
