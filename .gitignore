@@ -1,0 +1,17 @@
+# Local user configuration (auto-generated on first launch; do not commit personal paths)
+suites.json
+
+# Generated icon cache
+assets/*.ico
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+*.log
+.DS_Store
+Thumbs.db

@@ -1,0 +1,62 @@
+{
+  "projects_root": "",
+  "active_profile": "default",
+  "ipc_port": 47821,
+  "project_profiles": {},
+  "profiles": [
+    {
+      "id": "default",
+      "name": "默认 AI 开发套件",
+      "app_ids": [
+        "antigravity",
+        "dsh"
+      ]
+    }
+  ],
+  "apps": [
+    {
+      "id": "antigravity",
+      "name": "Antigravity",
+      "type": "exe",
+      "target": "C:\\Users\\<YourName>\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe",
+      "args": [
+        "--remote-debugging-port=0"
+      ],
+      "cwd": "",
+      "start_order": 20,
+      "start_delay_sec": 0.5,
+      "graceful_timeout_sec": 5.0,
+      "match_paths": [],
+      "match_names": [
+        "Antigravity.exe",
+        "language_server.exe"
+      ],
+      "exclude_names": [],
+      "ignore_parent_names": [],
+      "headless_ok": false,
+      "enabled": true,
+      "notes": "Google Antigravity 桌面客户端（自动携带 --remote-debugging-port=0 供壁纸与胶囊插件注入）"
+    },
+    {
+      "id": "dsh",
+      "name": "DeepSeek Harness (DSH)",
+      "type": "exe",
+      "target": "",
+      "args": [],
+      "cwd": "",
+      "start_order": 20,
+      "start_delay_sec": 0.5,
+      "graceful_timeout_sec": 4.0,
+      "match_paths": [],
+      "match_names": [],
+      "exclude_names": [],
+      "ignore_parent_names": [],
+      "headless_ok": false,
+      "enabled": true,
+      "notes": "DeepSeek Harness 客户端或 CLI 服务；首次启动自动探测，也可在界面点右侧「配置」指定"
+    }
+  ],
+  "last_client_versions": {},
+  "skin_patches": [],
+  "extension_overrides": {}
+}
