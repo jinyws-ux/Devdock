@@ -185,6 +185,14 @@ def check_skin_patch(patch: SkinPatchEntry) -> SkinPatchStatus:
         if proc.returncode != 0:
             return SkinPatchStatus(patch.id, "needs_repair", "体检异常，建议重打补丁", output)
 
+        if "桌面补丁缺失" in output:
+            return SkinPatchStatus(
+                patch.id,
+                "needs_repair",
+                "检测到猫头底栏补丁缺失（客户端升级已覆写），点「重打」即可恢复",
+                output,
+            )
+
         if patch.healthy_markers:
             missing_markers = [m for m in patch.healthy_markers if m not in output]
             if missing_markers:
@@ -306,6 +314,19 @@ def _read_metadata_from_dir(folder: Path) -> tuple[str, str, str]:
             repo = extract_github_repo(remote)
         except Exception:
             pass
+
+    if not repo:
+        readme = folder / "README.md"
+        if readme.exists():
+            try:
+                head = readme.read_text(encoding="utf-8", errors="ignore")[:4000]
+                for m in re.finditer(r"https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)", head):
+                    cand = m.group(1).rstrip(".")
+                    if cand.lower().endswith("/" + folder.name.lower()):
+                        repo = cand
+                        break
+            except Exception:
+                pass
 
     return name, version, repo
 

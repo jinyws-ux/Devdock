@@ -212,6 +212,26 @@ def build_default_skin_patches() -> list[SkinPatchEntry]:
         )
 
     plugins_root = home / ".gemini" / "config" / "plugins"
+
+    meme_dir = plugins_root / "agy-meme"
+    meme_script = meme_dir / "scripts" / "desktop.py"
+    if meme_script.exists():
+        patches.append(
+            SkinPatchEntry(
+                id="agy-meme-desktop",
+                name="agy-meme（猫头表情底栏补丁）",
+                client_app_id="antigravity",
+                check_cmd=f'python -B -X utf8 "{meme_script}" check-status',
+                repair_cmd=f'python -B -X utf8 "{meme_script}" install',
+                restore_cmd=f'python -B -X utf8 "{meme_script}" uninstall',
+                cwd=str(meme_dir),
+                require_stop_client=True,
+                healthy_markers=[],
+                enabled=True,
+                notes="Antigravity 升级后若猫头底栏消失，自动关停客户端重打 install-desktop 并重启",
+            )
+        )
+
     prism_dir = plugins_root / "obsidian-prism"
     capsule_dir = plugins_root / "agy-capsule"
     if prism_dir.exists() or capsule_dir.exists():
